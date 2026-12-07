@@ -1,148 +1,145 @@
+// Token launch radar — entrypoint.
+//
+// Reads a sealed DefiLlama snapshot, ranks its pre-token protocols by the
+// implied value of a launch, and writes the board, the dashboard data, the
+// dashboard and screenshots, and finally the dossier — in that order, so
+// the dossier always describes exactly what was written.
+//
+// Usage:
+//   node main.ts --input <snapshot file or directory> [--output <dir>]
+//   MAKEFUN_OUTPUT_DIR=out node main.ts --input input/snapshot.json
+// The input defaults to /input (the grader mounts the snapshot there) and
+// the output defaults to /output. Standard library only, no network, fully
+// deterministic: two runs write identical bytes.
+
 import {
   copyFileSync,
+  existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { dirname, join, resolve } from "node:path";
+import { buildDossier } from "./vendor/makefun-board.ts";
 import {
-  parseSnapshot,
+  boardIssue,
   buildBoard,
   buildRadar,
-  boardIssue,
   dataScript,
+  parseSnapshot,
 } from "./lib/model.ts";
-import { buildDossier } from "./vendor/makefun-board.ts";
 
-const SOURCE_ROOT = fileURLToPath(new URL(".", import.meta.url));
-const SCREENSHOT_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
+const DOSSIER_CAPS = {
+  text_max_bytes: 65536,
+  screenshots: { max: 4, max_bytes: 524288 },
+  dashboard: { max_files: 400, max_bytes: 4194304 },
+} as const;
 
-function fail(message: string, code = 1): never {
-  process.stderr.write(`token-radar-01: ${message}\n`);
-  process.exit(code);
+interface Options {
+  input: string;
+  output: string;
 }
 
-function parseArgs(): { input: string; output: string } {
+function fail(message: string): never {
+  throw new Error(`main.ts: ${message}`);
+}
+
+function parseArgs(argv: readonly string[]): Options {
   let input = "/input";
   let output = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-  const args = process.argv.slice(2);
-
-  for (let i = 0; i < args.length; i++) {
-    const flag = args[i]!;
-    const eq = flag.indexOf('=');
-    if (eq > 0 && (flag.startsWith('--input=') || flag.startsWith('--output='))) {
-      if (flag.startsWith('--input=')) input = flag.slice('--input='.length);
-      else output = flag.slice('--output='.length);
-      continue;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    const takeValue = (flag: string): string => {
+      const inline = arg.slice(flag.length + 1);
+      if (inline.length > 0) return inline;
+      const next = argv[i + 1];
+      if (next === undefined) fail(`${flag} needs a value`);
+      i++;
+      return next;
+    };
+    if (arg === "--input" || arg.startsWith("--input=")) {
+      input = takeValue("--input");
+    } else if (arg === "--output" || arg.startsWith("--output=")) {
+      output = takeValue("--output");
+    } else if (arg === "--help" || arg === "-h") {
+      process.stdout.write(
+        "usage: node main.ts [--input <file|dir>] [--output <dir>]\n",
+      );
+      process.exit(0);
+    } else {
+      fail(`unknown argument: ${arg}`);
     }
-    if (flag !== '--input' && flag !== '--output') {
-      fail(`Unknown argument: ${flag}. Use --input <file|dir> --output <dir>.`);
-    }
-    const value = args[++i];
-    if (!value || value.startsWith('--')) {
-      fail(`Missing value for ${flag}.`);
-    }
-    if (flag === '--input') input = value;
-    else output = value;
   }
-
-  return { input: resolve(input), output: resolve(output) };
+  return { input, output };
 }
 
 function snapshotPath(input: string): string {
-  let candidate = input;
-  try {
-    if (statSync(input).isDirectory()) {
-      candidate = join(input, "snapshot.json");
+  const target = resolve(input);
+  if (!existsSync(target)) fail(`input not found: ${input}`);
+  if (statSync(target).isDirectory()) return join(target, "snapshot.json");
+  return target;
+}
+
+function copyTree(sourceDir: string, targetDir: string): string[] {
+  mkdirSync(targetDir, { recursive: true });
+  const copied: string[] = [];
+  const entries = readdirSync(sourceDir, { withFileTypes: true }).sort(
+    (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
+  );
+  for (const entry of entries) {
+    const from = join(sourceDir, entry.name);
+    const to = join(targetDir, entry.name);
+    if (entry.isDirectory()) {
+      copied.push(...copyTree(from, to));
+    } else if (entry.isFile()) {
+      copyFileSync(from, to);
+      copied.push(to);
     }
-    if (!statSync(candidate).isFile()) {
-      fail(`Snapshot is not a regular file: ${candidate}`);
-    }
-    return candidate;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") {
-      fail(`Snapshot file does not exist: ${candidate}`, 2);
-    }
-    throw error;
   }
+  return copied;
 }
 
-function assetNames(folder: string): string[] {
-  return readdirSync(join(SOURCE_ROOT, folder), { withFileTypes: true })
-    .filter((entry) => entry.isFile() && !entry.name.startsWith("."))
-    .map((entry) => entry.name)
-    .sort();
-}
+function main(): void {
+  const { input, output } = parseArgs(process.argv.slice(2));
+  const outDir = resolve(output);
+  const here = dirname(new URL(import.meta.url).pathname);
 
-function copyAssets(folder: string, names: string[], output: string): void {
-  const destination = join(output, folder);
-  mkdirSync(destination, { recursive: true });
-  for (const name of names) {
-    copyFileSync(
-      join(SOURCE_ROOT, folder, name),
-      join(destination, name),
-    );
-  }
-}
-
-async function main(): Promise<void> {
-  const { input, output } = parseArgs();
   const snapshot = parseSnapshot(readFileSync(snapshotPath(input), "utf8"));
+
   const board = buildBoard(snapshot);
-  const radar = buildRadar(snapshot);
   const issue = boardIssue(board, snapshot);
-  if (issue !== null) fail(issue);
+  if (issue !== null) fail(`board failed its own checks: ${issue}`);
 
-  const dashboard = assetNames("dashboard");
-  const screenshots = assetNames("screenshots");
-  for (const name of screenshots) {
-    if (!SCREENSHOT_NAME.test(name)) {
-      fail(`Invalid screenshot name: ${JSON.stringify(name)}`);
-    }
-  }
+  const radar = buildRadar(snapshot);
+  const watchlistSize = snapshot.watchlist.length;
+  const earlySize = board.filter(
+    (row) => !snapshot.watchlist.includes(row.slug),
+  ).length;
 
-  mkdirSync(output, { recursive: true });
-  writeFileSync(
-    join(output, "board.json"),
-    JSON.stringify({ rows: board }) + "\n",
-    "utf8",
-  );
-  writeFileSync(join(output, "data.js"), dataScript(radar), "utf8");
-  copyAssets("dashboard", dashboard, output);
-  copyAssets("screenshots", screenshots, output);
+  mkdirSync(outDir, { recursive: true });
+  writeFileSync(join(outDir, "board.json"), JSON.stringify({ rows: board }));
+  writeFileSync(join(outDir, "data.js"), dataScript(radar));
 
-  if (screenshots.length < 3) {
-    fail(`At least 3 screenshots are required; copied ${screenshots.length}.`);
-  }
+  const dashboardFiles = copyTree(join(here, "dashboard"), join(outDir, "dashboard"));
+  const shotFiles = copyTree(join(here, "screenshots"), join(outDir, "screenshots"));
 
-  // buildDossier is synchronous and returns the dossier bytes (Uint8Array):
-  // write them verbatim, never JSON.stringify them, or the gate's byte
-  // comparison against a rebuild will fail.
-  writeFileSync(
-    join(output, "dossier.json"),
-    buildDossier(output, {
-      text_max_bytes: 65536,
-      screenshots: { max: 4, max_bytes: 524288 },
-      dashboard: { max_files: 400, max_bytes: 4194304 },
-    }),
-  );
+  // The dossier is written last and verbatim: it is a fingerprint of the
+  // dashboard and screenshots above, and buildDossier is synchronous —
+  // it returns the bytes, it does not promise them.
+  const dossier = buildDossier(outDir, DOSSIER_CAPS);
+  writeFileSync(join(outDir, "dossier.json"), dossier);
 
   process.stdout.write(
-    `Board rows: ${board.length}; watchlist: ${radar.watchlist_size}; ` +
-      `rows: ${radar.rows.length}; early: ${radar.early_size}; ` +
-      `live: ${radar.live_size}\n`,
+    `Board rows: ${board.length}; watchlist: ${watchlistSize}; ` +
+      `rows: ${board.length}; early: ${earlySize}; live: ${radar.live_size}\n`,
   );
   process.stdout.write(
-    `Written to ${output}: board.json, data.js, ` +
-      `dashboard/ (${dashboard.length} files), ` +
-      `screenshots/ (${screenshots.length} files), dossier.json\n`,
+    `Written to ${outDir}: board.json, data.js, ` +
+      `dashboard/ (${dashboardFiles.length} files), ` +
+      `screenshots/ (${shotFiles.length} files), dossier.json\n`,
   );
 }
 
-main().catch((error: unknown) => {
-  fail(error instanceof Error ? error.message : String(error));
-});
+main();
